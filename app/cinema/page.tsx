@@ -1,9 +1,10 @@
 'use client';
 import { useEffect, useState } from 'react';
+import confetti from 'canvas-confetti';
 import { supabase, ChallengeDay } from '@/lib/supabase';
 import { useDay } from '@/components/Shell';
 
-const field = 'rounded-xl border border-white/10 bg-transparent p-3';
+const field = 'rounded-lg border-2 border-slate-200 p-3 focus:border-red-600 focus:outline-none';
 
 export default function Cinema() {
   const { day } = useDay();
@@ -24,15 +25,21 @@ export default function Cinema() {
   const update = async (patch: Partial<ChallengeDay>) => {
     const { error } = await supabase.from('challenge_days').update(patch).eq('day_number', day);
     setError(error ? 'Saqlanmadi. Qayta urinib ko‘ring.' : '');
-    if (!error) setData((d) => d && { ...d, ...patch });
-    return !error;
+    if (error) return false;
+    setData((d) => d && { ...d, ...patch });
+    if (patch.episode_watched) confetti();
+    return true;
   };
+
+  const phrases = data?.episode_phrases ?? [];
 
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!data || !phrase.trim() || !meaning.trim()) return;
-    const ok = await update({ episode_phrases: [...(data.episode_phrases ?? []), { phrase: phrase.trim(), meaning: meaning.trim() }] });
-    if (ok) { setPhrase(''); setMeaning(''); }
+    if (await update({ episode_phrases: [...phrases, { phrase: phrase.trim(), meaning: meaning.trim() }] })) {
+      setPhrase('');
+      setMeaning('');
+    }
   };
 
   const speak = (text: string) => {
@@ -43,27 +50,31 @@ export default function Cinema() {
   };
 
   return (
-    <div className="space-y-5">
-      <h1 className="text-3xl font-bold">{day}-seriya</h1>
-      {error && <p role="alert" className="text-rose-300">{error}</p>}
-      <input value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => data && update({ episode_title: title })} placeholder="Masalan: Friends S01E01" className={`${field} w-full`} />
-      <button disabled={!data} onClick={() => update({ episode_watched: !data?.episode_watched })} className="rounded-xl bg-emerald-400 px-5 py-3 font-semibold text-emerald-950">
-        {data?.episode_watched ? 'Ko‘rildi (bekor qilish)' : 'Ko‘rdim deb belgilash'}
-      </button>
-      <h2 className="text-xl font-semibold">Iboralar</h2>
-      <form onSubmit={add} className="flex gap-2">
+    <section className="space-y-6">
+      <h1 className="text-center text-4xl font-bold uppercase">{day}-seriya</h1>
+      {error && <p role="alert" className="text-center text-rose-300">{error}</p>}
+      <div className="flex flex-wrap gap-3 rounded-xl bg-white p-6 text-slate-800 shadow-xl">
+        <input value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => data && update({ episode_title: title })} placeholder="Masalan: Friends S01E01" className={`${field} flex-1`} />
+        <button disabled={!data} onClick={() => update({ episode_watched: !data?.episode_watched })}
+          className={`rounded-full px-6 py-3 font-bold text-white ${data?.episode_watched ? 'bg-emerald-500' : 'bg-red-600'}`}>
+          {data?.episode_watched ? '✓ Ko‘rildi' : 'Ko‘rdim'}
+        </button>
+      </div>
+      <h2 className="text-center text-2xl font-bold uppercase">Yangi iboralar</h2>
+      <form onSubmit={add} className="flex flex-wrap gap-3 rounded-xl bg-white p-6 text-slate-800">
         <input value={phrase} onChange={(e) => setPhrase(e.target.value)} placeholder="Inglizcha ibora" className={`${field} flex-1`} />
         <input value={meaning} onChange={(e) => setMeaning(e.target.value)} placeholder="O‘zbekcha ma’nosi" className={`${field} flex-1`} />
-        <button className="rounded-xl bg-white/10 px-5">Qo‘shish</button>
+        <button className="rounded-full bg-red-600 px-6 font-bold text-white">Qo‘shish</button>
       </form>
-      <ul className="divide-y divide-white/10">
-        {(data?.episode_phrases ?? []).map((p, i) => (
-          <li key={i} className="flex justify-between gap-4 py-3">
-            <button onClick={() => speak(p.phrase)} title="Eshitish" className="font-semibold text-emerald-300">{p.phrase}</button>
-            <span>{p.meaning}</span>
-          </li>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {phrases.map((p, i) => (
+          <div key={i} className="rounded-xl border-b-4 border-red-600 bg-white p-5 text-slate-800">
+            <button onClick={() => speak(p.phrase)} title="Eshitish" className="text-xl font-bold">🔊 {p.phrase}</button>
+            <p className="text-slate-500">{p.meaning}</p>
+            <button onClick={() => update({ episode_phrases: phrases.filter((_, n) => n !== i) })} className="mt-2 text-sm text-red-600">O‘chirish</button>
+          </div>
         ))}
-      </ul>
-    </div>
+      </div>
+    </section>
   );
 }
