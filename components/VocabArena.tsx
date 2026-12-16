@@ -8,11 +8,14 @@ import {
   Check,
   Eye,
   EyeOff,
+  FileText,
   Headphones,
   HelpCircle,
   Keyboard,
   Layers,
+  Lightbulb,
   Plus,
+  RefreshCw,
   RotateCw,
   Search,
   Volume2,
@@ -26,47 +29,205 @@ type Props = {
   onWordsUpdated: () => void;
 };
 
-type Mode = 'cards' | 'typing' | 'dictation';
-type FilterKind = 'all' | 'new' | 'done' | 'hard';
+type Mode = 'cards' | 'typing' | 'dictation' | 'cloze' | 'review';
+type FilterKind = 'all' | 'new' | 'done' | 'hard' | 'due';
 
-const STREAK_TARGET = 3;
+type WordExtraMeta = {
+  mnemonic?: string;
+  srLevel?: number;
+  nextReview?: number;
+  lastReview?: number | null;
+};
 
-function playWordAudio(text: string) {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+const LEARN_STREAK = 3;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SR_INTERVALS = [0, 1, 3, 7, 14, 30];
+const META_STORAGE_KEY = 'iqror_30d_vocab_meta_v1';
+
+const PREFERRED_VOICES = [
+  'Microsoft Ava Online (Natural)',
+  'Microsoft Aria Online (Natural)',
+  'Microsoft Jenny Online (Natural)',
+  'Microsoft Guy Online (Natural)',
+  'Google US English',
+  'Samantha',
+  'Daniel',
+  'Google UK English Female',
+  'Google UK English Male',
+];
+
+function loadMetaMap(): Record<string, WordExtraMeta> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(META_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, WordExtraMeta>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveMetaMap(map: Record<string, WordExtraMeta>) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(META_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // storage cheklansa ham davom etadi
+  }
+}
+
+function pickBestVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) return null;
+  for (const name of PREFERRED_VOICES) {
+    const found = voices.find((v) => v.name === name);
+    if (found) return found;
+  }
+  const natural = voices.find((v) => /natural|neural/i.test(v.name) && v.lang.startsWith('en'));
+  if (natural) return natural;
+  return voices.find((v) => v.lang.startsWith('en-US') || v.lang.startsWith('en-GB')) || null;
+}
+
+function speakEnglish(text: string, onDone?: () => void) {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) {
+    onDone?.();
+    return;
+  }
   try {
     window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'en-US';
-    utterance.rate = 0.85;
-    window.speechSynthesis.speak(utterance);
+    const utt = new SpeechSynthesisUtterance(text);
+    utt.lang = 'en-US';
+    utt.rate = 0.8;
+    utt.pitch = 1.03;
+    const voice = pickBestVoice();
+    if (voice) utt.voice = voice;
+    utt.onend = () => onDone?.();
+    utt.onerror = () => onDone?.();
+    window.speechSynthesis.speak(utt);
   } catch {
-    // Ovoz tizimi mavjud bo'lmasa ham davom etadi
+    onDone?.();
   }
+}
+
+function normalizeText(str: string): string {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[’‘`´]/g, "'")
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function isSingleTypo(a: string, b: string): boolean {
+  if (a === b) return false;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  if (la === lb) {
+    const diffs: number[] = [];
+    for (let i = 0; i < la; i++) {
+      if (a[i] !== b[i]) diffs.push(i);
+    }
+    if (diffs.length === 1) return true;
+    if (diffs.length === 2 && diffs[1] === diffs[0] + 1 && a[diffs[0]] === b[diffs[1]] && a[diffs[1]] === b[diffs[0]]) {
+      return true;
+    }
+    return false;
+  }
+  const s = la < lb ? a : b;
+  const l = la < lb ? b : a;
+  let i = 0;
+  while (i < s.length && s[i] === l[i]) i++;
+  return s.slice(i) === l.slice(i + 1);
+}
+
+function getClozeParts(w: VocabWord | undefined): { before: string; after: string; answer: string } | null {
+  if (!w || !w.example || !w.word) return null;
+  const escaped = w.word.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!escaped) return null;
+  const re = new RegExp(`\\b${escaped}(?:s|es|ed|d|ing|ly|er|est)?\\b`, 'i');
+  const match = re.exec(w.example);
+  if (!match) return null;
+  return {
+    before: w.example.slice(0, match.index),
+    after: w.example.slice(match.index + match[0].length),
+    answer: match[0],
+  };
 }
 
 export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) {
   const { notify } = useDay();
 
+  const [metaMap, setMetaMap] = useState<Record<string, WordExtraMeta>>(() => loadMetaMap());
   const [mode, setMode] = useState<Mode>('cards');
   const [filter, setFilter] = useState<FilterKind>('all');
   const [search, setSearch] = useState('');
   const [hideTranslations, setHideTranslations] = useState(false);
   const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({});
-  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [speakingKey, setSpeakingKey] = useState<string | null>(null);
 
-  // Test / diktant holati
   const [index, setIndex] = useState(0);
   const [input, setInput] = useState('');
-  const [result, setResult] = useState<'idle' | 'correct' | 'wrong'>('idle');
+  const [feedback, setFeedback] = useState<{
+    kind: 'idle' | 'correct' | 'near' | 'wrong';
+    message: string;
+    nextDays?: number;
+  }>({ kind: 'idle', message: '' });
   const [hint, setHint] = useState(false);
   const [sessionRight, setSessionRight] = useState(0);
   const [sessionAsked, setSessionAsked] = useState(0);
 
-  // Ommaviy so'z qo'shish
   const [adding, setAdding] = useState(false);
   const [bulk, setBulk] = useState('');
   const [savingBulk, setSavingBulk] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.onvoiceschanged = () => {
+        window.speechSynthesis.getVoices();
+      };
+    }
+  }, []);
+
+  const updateMeta = useCallback((wordId: string, patch: WordExtraMeta) => {
+    setMetaMap((prev) => {
+      const next = {
+        ...prev,
+        [wordId]: { ...(prev[wordId] ?? {}), ...patch },
+      };
+      saveMetaMap(next);
+      return next;
+    });
+  }, []);
+
+  const nowTs = Date.now();
+
+  const getSrLevel = useCallback(
+    (w: VocabWord) => {
+      const m = metaMap[w.id];
+      if (typeof m?.srLevel === 'number') return m.srLevel;
+      return w.learned ? 1 : 0;
+    },
+    [metaMap]
+  );
+
+  const getNextReview = useCallback(
+    (w: VocabWord) => {
+      const m = metaMap[w.id];
+      if (typeof m?.nextReview === 'number') return m.nextReview;
+      return w.learned ? 0 : nowTs;
+    },
+    [metaMap, nowTs]
+  );
+
+  const dueWords = useMemo(
+    () => words.filter((w) => w.learned && getNextReview(w) <= nowTs),
+    [words, getNextReview, nowTs]
+  );
+
+  const learnedCount = useMemo(() => words.filter((w) => w.learned).length, [words]);
+  const hardCount = useMemo(() => words.filter((w) => (w.wrong_count || 0) > 0).length, [words]);
 
   const sorted = useMemo(() => {
     return [...words].sort(
@@ -77,15 +238,21 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
     );
   }, [words]);
 
-  const learnedCount = useMemo(() => words.filter((w) => w.learned).length, [words]);
-  const hardCount = useMemo(() => words.filter((w) => (w.wrong_count || 0) > 0).length, [words]);
-
   const queue = useMemo(() => {
+    if (mode === 'review') {
+      if (dueWords.length > 0) return dueWords;
+      const learnedList = sorted.filter((w) => w.learned);
+      return learnedList.length > 0 ? learnedList : sorted;
+    }
+    if (mode === 'cloze') {
+      const withExample = sorted.filter((w) => !!getClozeParts(w));
+      const unlearnedEx = withExample.filter((w) => !w.learned);
+      if (unlearnedEx.length > 0) return unlearnedEx;
+      if (withExample.length > 0) return withExample;
+    }
     const unlearned = sorted.filter((w) => !w.learned);
-    if (unlearned.length > 0) return unlearned;
-    // Barcha so'zlar yodlangan bo'lsa, takrorlash uchun barcha so'zlarni navbatga qo'yamiz
-    return sorted;
-  }, [sorted]);
+    return unlearned.length > 0 ? unlearned : sorted;
+  }, [mode, dueWords, sorted]);
 
   const active = queue.length > 0 ? queue[index % queue.length] : undefined;
 
@@ -95,29 +262,43 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
       if (filter === 'new' && w.learned) return false;
       if (filter === 'done' && !w.learned) return false;
       if (filter === 'hard' && (w.wrong_count || 0) === 0) return false;
+      if (filter === 'due' && (!w.learned || getNextReview(w) > nowTs)) return false;
       if (!q) return true;
-      return `${w.word} ${w.translation} ${w.example ?? ''}`.toLowerCase().includes(q);
+      const mnemo = metaMap[w.id]?.mnemonic ?? '';
+      return `${w.word} ${w.translation} ${w.example ?? ''} ${mnemo}`.toLowerCase().includes(q);
     });
-  }, [sorted, filter, search]);
+  }, [sorted, filter, search, getNextReview, nowTs, metaMap]);
 
   useEffect(() => {
-    if ((mode === 'dictation' || mode === 'typing') && active && result === 'idle') {
-      if (mode === 'dictation') {
-        playWordAudio(active.word);
-      }
+    if (mode === 'dictation' && active && feedback.kind === 'idle') {
+      const timer = window.setTimeout(() => {
+        speakEnglish(active.word);
+      }, 250);
+      return () => window.clearTimeout(timer);
     }
-  }, [mode, active?.id, result]);
+  }, [mode, active?.id, feedback.kind]);
 
-  const handleSpeak = (id: string, text: string) => {
-    setSpeakingId(id);
-    playWordAudio(text);
-    window.setTimeout(() => {
-      setSpeakingId((cur) => (cur === id ? null : cur));
-    }, 1200);
+  const triggerSpeak = (key: string, text: string) => {
+    setSpeakingKey(key);
+    speakEnglish(text, () => {
+      setSpeakingKey((cur) => (cur === key ? null : cur));
+    });
   };
 
   const toggleFlip = (id: string) => {
     setFlippedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleEditMnemonic = (w: VocabWord) => {
+    const current = metaMap[w.id]?.mnemonic ?? '';
+    const ans = window.prompt(
+      `"${w.word}" so‘zini eslab qolish uchun assotsiatsiya yoki hikoya yozing:`,
+      current
+    );
+    if (ans === null) return;
+    const trimmed = ans.trim().slice(0, 220);
+    updateMeta(w.id, { mnemonic: trimmed });
+    notify(trimmed ? 'Assotsiatsiya saqlandi' : 'Assotsiatsiya tozalandi', 'success');
   };
 
   const saveWordPatch = async (word: VocabWord, patch: Partial<VocabWord>) => {
@@ -142,13 +323,22 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
     const ok = await saveWordPatch(w, {
       learned: nextLearned,
       learned_at: nextLearned ? new Date().toISOString() : null,
-      correct_streak: nextLearned ? STREAK_TARGET : 0,
+      correct_streak: nextLearned ? LEARN_STREAK : 0,
     });
     if (ok) {
       if (nextLearned) {
+        updateMeta(w.id, {
+          srLevel: 1,
+          nextReview: Date.now() + SR_INTERVALS[1] * DAY_MS,
+          lastReview: Date.now(),
+        });
         confetti({ particleCount: 40, spread: 55, origin: { y: 0.7 } });
-        notify(`"${w.word}" yodlandi deb belgilandi`, 'success');
+        notify(`"${w.word}" yodlandi · 1 kundan keyin takrorlashga tushadi`, 'success');
       } else {
+        updateMeta(w.id, {
+          srLevel: 0,
+          nextReview: Date.now(),
+        });
         notify(`"${w.word}" qolgan so‘zlarga qaytarildi`, 'info');
       }
     }
@@ -157,7 +347,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
   const goNextQuestion = useCallback((step = 1) => {
     setIndex((prev) => prev + step);
     setInput('');
-    setResult('idle');
+    setFeedback({ kind: 'idle', message: '' });
     setHint(false);
   }, []);
 
@@ -166,69 +356,135 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
       if (e) e.preventDefault();
       if (!active) return;
 
-      if (result !== 'idle') {
-        goNextQuestion(result === 'correct' && !active.learned ? 0 : 1);
+      if (feedback.kind !== 'idle') {
+        const shouldKeepIndex = feedback.kind === 'correct' && !active.learned && (active.correct_streak || 0) + (hint ? 0 : 1) >= LEARN_STREAK;
+        goNextQuestion(shouldKeepIndex ? 0 : 1);
         return;
       }
 
-      const typed = input.trim().toLowerCase();
-      if (!typed) {
+      const typedNorm = normalizeText(input);
+      if (!typedNorm) {
         notify('Avval inglizcha so‘zni yozing', 'info');
         return;
       }
 
-      const expected = active.word.trim().toLowerCase();
+      const clozeParts = mode === 'cloze' ? getClozeParts(active) : null;
+      const expectedList = [active.word, ...(clozeParts ? [clozeParts.answer] : [])].map(normalizeText);
+      const isExact = expectedList.includes(typedNorm);
+      const isNear = !isExact && expectedList.some((exp) => exp.length >= 4 && isSingleTypo(typedNorm, exp));
+
       setSessionAsked((c) => c + 1);
 
-      if (typed !== expected) {
-        setResult('wrong');
-        playWordAudio(active.word);
-        notify(`Noto‘g‘ri. To‘g‘ri javob: ${active.word}`, 'error');
+      if (isExact) {
+        setSessionRight((c) => c + 1);
+        triggerSpeak(`quiz-${active.id}`, active.word);
+
+        if (mode === 'review' && active.learned) {
+          const curLvl = Math.max(1, getSrLevel(active));
+          const nextLvl = Math.min(SR_INTERVALS.length - 1, curLvl + 1);
+          const intervalDays = SR_INTERVALS[nextLvl];
+          updateMeta(active.id, {
+            srLevel: nextLvl,
+            lastReview: Date.now(),
+            nextReview: Date.now() + intervalDays * DAY_MS,
+          });
+          setFeedback({
+            kind: 'correct',
+            message: `To‘g‘ri! Keyingi takrorlash: ${intervalDays} kundan keyin (daraja ${nextLvl}/${SR_INTERVALS.length - 1})`,
+            nextDays: intervalDays,
+          });
+          notify(`To‘g‘ri! ${intervalDays} kundan keyin qayta so‘raladi`, 'success');
+          await saveWordPatch(active, {
+            review_count: (active.review_count || 0) + 1,
+          });
+          return;
+        }
+
+        const nextStreak = (active.correct_streak || 0) + (hint ? 0 : 1);
+        const justLearned = !active.learned && nextStreak >= LEARN_STREAK;
+
+        if (justLearned) {
+          updateMeta(active.id, {
+            srLevel: 1,
+            lastReview: Date.now(),
+            nextReview: Date.now() + SR_INTERVALS[1] * DAY_MS,
+          });
+          confetti({ particleCount: 75, spread: 70, origin: { y: 0.65 } });
+          setFeedback({
+            kind: 'correct',
+            message: `Zo‘r! "${active.word}" ${LEARN_STREAK}/${LEARN_STREAK} ketma-ketlik bilan yodlandi!`,
+          });
+          notify(`"${active.word}" yodlandi! 1 kundan keyin takrorlanadi`, 'success');
+        } else {
+          setFeedback({
+            kind: 'correct',
+            message: hint
+              ? `To‘g‘ri (maslahat bilan): ${active.word}`
+              : `To‘g‘ri! Ketma-ketlik: ${Math.min(LEARN_STREAK, nextStreak)}/${LEARN_STREAK}`,
+          });
+          notify(`To‘g‘ri! (${Math.min(LEARN_STREAK, nextStreak)}/${LEARN_STREAK})`, 'success');
+        }
+
+        window.setTimeout(async () => {
+          const ok = await saveWordPatch(active, {
+            correct_streak: nextStreak,
+            review_count: (active.review_count || 0) + 1,
+            ...(justLearned ? { learned: true, learned_at: new Date().toISOString() } : {}),
+          });
+          if (ok) {
+            goNextQuestion(justLearned ? 0 : 1);
+          } else {
+            setFeedback({ kind: 'idle', message: '' });
+          }
+        }, 700);
+        return;
+      }
+
+      if (isNear) {
+        setFeedback({
+          kind: 'near',
+          message: `Deyarli to‘g‘ri (bitta harf farq). To‘g‘ri yozilishi: ${active.word}`,
+        });
+        notify('Deyarli to‘g‘ri — imloni tekshiring', 'info');
+        return;
+      }
+
+      triggerSpeak(`quiz-${active.id}`, active.word);
+      if (mode === 'review' && active.learned) {
+        updateMeta(active.id, {
+          srLevel: 0,
+          nextReview: Date.now(),
+          lastReview: Date.now(),
+        });
+        setFeedback({
+          kind: 'wrong',
+          message: `Noto‘g‘ri. To‘g‘ri javob: ${active.word} — so‘z qolgan so‘zlarga qaytdi`,
+        });
+        notify(`"${active.word}" qolgan so‘zlarga qaytarildi`, 'error');
         await saveWordPatch(active, {
+          learned: false,
+          learned_at: null,
           correct_streak: 0,
           wrong_count: (active.wrong_count || 0) + 1,
         });
         return;
       }
 
-      setResult('correct');
-      setSessionRight((c) => c + 1);
-      playWordAudio(active.word);
-
-      const nextStreak = (active.correct_streak || 0) + (hint ? 0 : 1);
-      const justLearned = !active.learned && nextStreak >= STREAK_TARGET;
-
-      if (justLearned) {
-        confetti({ particleCount: 75, spread: 70, origin: { y: 0.65 } });
-        notify(`Zo‘r! "${active.word}" ${STREAK_TARGET}/3 ketma-ketlik bilan yodlandi!`, 'success');
-      } else {
-        notify(
-          hint
-            ? 'To‘g‘ri (maslahat bilan — ketma-ketlik saqlandi)'
-            : `To‘g‘ri! Ketma-ketlik: ${Math.min(STREAK_TARGET, nextStreak)}/${STREAK_TARGET}`,
-          'success'
-        );
-      }
-
-      window.setTimeout(async () => {
-        const ok = await saveWordPatch(active, {
-          correct_streak: nextStreak,
-          review_count: (active.review_count || 0) + 1,
-          ...(justLearned ? { learned: true, learned_at: new Date().toISOString() } : {}),
-        });
-        if (ok) {
-          goNextQuestion(justLearned ? 0 : 1);
-        } else {
-          setResult('idle');
-        }
-      }, 650);
+      setFeedback({
+        kind: 'wrong',
+        message: `Noto‘g‘ri. To‘g‘ri javob: ${active.word} (${active.translation})`,
+      });
+      notify(`Noto‘g‘ri: ${active.word}`, 'error');
+      await saveWordPatch(active, {
+        correct_streak: 0,
+        wrong_count: (active.wrong_count || 0) + 1,
+      });
     },
-    [active, result, input, hint, goNextQuestion, notify]
+    [active, feedback.kind, input, mode, hint, goNextQuestion, notify, getSrLevel, updateMeta]
   );
 
-  // Javob tekshirilgandan keyin Enter bosilganda keyingi savolga o'tish
   useEffect(() => {
-    if (mode === 'cards' || result === 'idle') return;
+    if (mode === 'cards' || feedback.kind === 'idle') return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === 'Enter') {
         ev.preventDefault();
@@ -237,7 +493,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode, result, checkAnswer]);
+  }, [mode, feedback.kind, checkAnswer]);
 
   const handleBulkAdd = async () => {
     const rows = bulk
@@ -282,101 +538,74 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
   };
 
   const progressPct = words.length > 0 ? Math.round((learnedCount / words.length) * 100) : 0;
-  const maskedExample =
-    active?.example && active.word
-      ? active.example.replace(
-          new RegExp(active.word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
-          '______'
-        )
-      : '';
+  const clozeParts = mode === 'cloze' ? getClozeParts(active) : null;
 
   return (
     <section className="space-y-7">
-      {/* Yuqori statistika kartasi */}
-      <div className="rich-card rounded-2xl border border-white/15 bg-white/5 p-6 text-center backdrop-blur-md">
-        <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-4 py-1 text-xs font-bold uppercase tracking-widest text-emerald-300">
-          <BookOpen className="h-3.5 w-3.5" /> Kunlik 40 ta lug‘at · 3/3 ketma-ketlik
-        </span>
-        <h1 className="mt-3 text-3xl font-bold uppercase tracking-tight text-white sm:text-4xl">
-          {dayNumber}-kun lug‘ati
-        </h1>
-        <p className="mt-2 text-lg text-white/85">
-          <b className="text-amber-300">{learnedCount}</b> / {words.length} so‘z yodlandi ({progressPct}%)
-          {hardCount > 0 && (
-            <>
-              {' '}
-              · <b className="text-rose-300">{hardCount}</b> ta xato qilingan
-            </>
-          )}
-        </p>
+      {/* Yuqori statistika va takrorlash paneli */}
+      <div className="rich-card rounded-2xl border border-white/15 bg-white/5 p-6 backdrop-blur-md">
+        <div className="text-center">
+          <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-4 py-1 text-xs font-bold uppercase tracking-widest text-emerald-300">
+            <BookOpen className="h-3.5 w-3.5" /> Kunlik 40 ta lug‘at · 3/3 ketma-ketlik · 1→30 kun takrorlash
+          </span>
+          <h1 className="mt-3 text-3xl font-bold uppercase tracking-tight text-white sm:text-4xl">
+            {dayNumber}-kun lug‘ati
+          </h1>
+          <p className="mt-2 text-lg text-white/85">
+            <b className="text-amber-300">{learnedCount}</b> / {words.length} so‘z yodlandi ({progressPct}%)
+            {dueWords.length > 0 && (
+              <>
+                {' '}
+                · <b className="text-emerald-300">{dueWords.length}</b> ta takrorlash vaqti kelgan
+              </>
+            )}
+          </p>
 
-        <div className="mx-auto mt-4 max-w-xl">
-          <div className="h-2.5 overflow-hidden rounded-full bg-white/10">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-red-600 via-amber-400 to-emerald-400 transition-all duration-500"
-              style={{ width: `${progressPct}%` }}
-            />
+          <div className="mx-auto mt-4 max-w-xl">
+            <div className="h-2.5 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-red-600 via-amber-400 to-emerald-400 transition-all duration-500"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
           </div>
         </div>
 
         {/* Rejim tanlash tugmalari */}
         <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('cards');
-              goNextQuestion(0);
-            }}
-            className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold uppercase tracking-wide transition ${
-              mode === 'cards'
-                ? 'bg-red-600 text-white shadow-lg shadow-red-950/50'
-                : 'border border-white/15 bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
-            }`}
-          >
-            <Layers className="h-4 w-4" />
-            <span>Kartochkalar</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMode('typing');
-              setSessionRight(0);
-              setSessionAsked(0);
-              goNextQuestion(0);
-            }}
-            className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold uppercase tracking-wide transition ${
-              mode === 'typing'
-                ? 'bg-red-600 text-white shadow-lg shadow-red-950/50'
-                : 'border border-white/15 bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
-            }`}
-          >
-            <Keyboard className="h-4 w-4" />
-            <span>Yozish testi</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMode('dictation');
-              setSessionRight(0);
-              setSessionAsked(0);
-              goNextQuestion(0);
-            }}
-            className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold uppercase tracking-wide transition ${
-              mode === 'dictation'
-                ? 'bg-red-600 text-white shadow-lg shadow-red-950/50'
-                : 'border border-white/15 bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
-            }`}
-          >
-            <Headphones className="h-4 w-4" />
-            <span>Diktant</span>
-          </button>
+          {(
+            [
+              ['cards', 'Kartochkalar', Layers],
+              ['typing', 'Yozish testi', Keyboard],
+              ['dictation', 'Diktant', Headphones],
+              ['cloze', 'Bo‘sh joy', FileText],
+              ['review', `Takrorlash (${dueWords.length})`, RefreshCw],
+            ] as const
+          ).map(([m, label, Icon]) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => {
+                setMode(m);
+                setSessionRight(0);
+                setSessionAsked(0);
+                goNextQuestion(0);
+              }}
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-4 py-2.5 text-xs font-bold uppercase tracking-wide transition sm:text-sm ${
+                mode === m
+                  ? 'bg-red-600 text-white shadow-lg shadow-red-950/50'
+                  : 'border border-white/15 bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{label}</span>
+            </button>
+          ))}
 
           <button
             type="button"
             onClick={() => setAdding((v) => !v)}
-            className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold uppercase tracking-wide transition ${
+            className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-4 py-2.5 text-xs font-bold uppercase tracking-wide transition sm:text-sm ${
               adding
                 ? 'bg-emerald-600 text-white shadow-lg'
                 : 'border border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
@@ -394,7 +623,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
         </p>
       )}
 
-      {/* Ommaviy so'z qo'shish formasi */}
+      {/* Ommaviy so'z qo'shish */}
       {adding && (
         <div className="rich-card rounded-2xl border-l-8 border-emerald-500 bg-white p-6 text-slate-800">
           <h2 className="text-lg font-bold text-slate-900">
@@ -407,7 +636,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
             rows={6}
             value={bulk}
             onChange={(e) => setBulk(e.target.value)}
-            placeholder={'inevitable - muqarrar - Change is inevitable.\nresilient - chidamli'}
+            placeholder={'inevitable - muqarrar - Change is inevitable.\nresilient - chidamli - She is resilient.'}
             className="mt-3 w-full rounded-xl border-2 border-slate-200 bg-slate-50/70 p-3.5 text-sm text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
           />
           <div className="mt-3 flex items-center justify-end gap-3">
@@ -441,6 +670,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                   ['new', `Qolganlar (${words.length - learnedCount})`],
                   ['done', `Yodlangan (${learnedCount})`],
                   ['hard', `Qiyin (${hardCount})`],
+                  ['due', `Takrorlash (${dueWords.length})`],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -490,8 +720,11 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {shown.map((w) => {
                 const isFlipped = !!flippedIds[w.id];
-                const isSpeaking = speakingId === w.id;
-                const streak = Math.min(STREAK_TARGET, w.correct_streak || 0);
+                const isSpeakingWord = speakingKey === `word-${w.id}`;
+                const isSpeakingEx = speakingKey === `ex-${w.id}`;
+                const streak = Math.min(LEARN_STREAK, w.correct_streak || 0);
+                const srLvl = getSrLevel(w);
+                const mnemonic = metaMap[w.id]?.mnemonic ?? '';
 
                 return (
                   <div
@@ -499,7 +732,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                     onClick={() => toggleFlip(w.id)}
                     className={`rich-card group cursor-pointer rounded-2xl border-b-4 p-5 transition ${
                       isFlipped
-                        ? 'border-emerald-500 bg-gradient-to-br from-emerald-50 to-white text-slate-900'
+                        ? 'border-emerald-500 bg-gradient-to-br from-[#08261d] to-[#06152b] text-white'
                         : w.learned
                           ? 'border-emerald-500 bg-white text-slate-900'
                           : 'border-red-600 bg-white text-slate-900'
@@ -507,10 +740,21 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <span className="inline-block rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                        <span
+                          className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                            isFlipped
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-slate-100 text-slate-500'
+                          }`}
+                        >
                           {w.category || `${dayNumber}-kun`}
+                          {w.learned && srLvl > 0 ? ` · SR ${srLvl}/${SR_INTERVALS.length - 1}` : ''}
                         </span>
-                        <h3 className="mt-1.5 text-2xl font-extrabold tracking-tight text-slate-900">
+                        <h3
+                          className={`mt-1.5 text-2xl font-extrabold tracking-tight ${
+                            isFlipped ? 'text-emerald-300' : 'text-slate-900'
+                          }`}
+                        >
                           {isFlipped ? w.translation : w.word}
                         </h3>
                       </div>
@@ -518,15 +762,32 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                       <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"
-                          aria-label="Talaffuzni eshitish"
-                          onClick={() => handleSpeak(w.id, w.word)}
+                          aria-label="So‘z talaffuzini eshitish"
+                          onClick={() => triggerSpeak(`word-${w.id}`, w.word)}
                           className={`cursor-pointer rounded-full p-2 transition ${
-                            isSpeaking
+                            isSpeakingWord
                               ? 'bg-emerald-500 text-white ring-4 ring-emerald-400/30'
-                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                              : isFlipped
+                                ? 'bg-white/10 text-emerald-300 hover:bg-white/20'
+                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                           }`}
                         >
                           <Volume2 className="h-4 w-4" />
+                        </button>
+
+                        <button
+                          type="button"
+                          title="Assotsiatsiya (💡)"
+                          onClick={() => handleEditMnemonic(w)}
+                          className={`cursor-pointer rounded-full p-2 transition ${
+                            mnemonic
+                              ? 'bg-amber-400/25 text-amber-300'
+                              : isFlipped
+                                ? 'bg-white/10 text-white/70 hover:bg-white/20'
+                                : 'bg-slate-100 text-slate-600 hover:bg-amber-50 hover:text-amber-700'
+                          }`}
+                        >
+                          <Lightbulb className="h-4 w-4" />
                         </button>
 
                         <button
@@ -536,7 +797,9 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                           className={`cursor-pointer rounded-full p-2 transition ${
                             w.learned
                               ? 'bg-emerald-600 text-white shadow'
-                              : 'bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700'
+                              : isFlipped
+                                ? 'bg-white/10 text-white hover:bg-emerald-500'
+                                : 'bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700'
                           }`}
                         >
                           <Check className="h-4 w-4" />
@@ -553,25 +816,55 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                         {w.translation}
                       </p>
                     ) : (
-                      <p className="mt-2 text-sm font-semibold text-slate-600">
-                        Inglizcha: <span className="font-extrabold text-slate-900">{w.word}</span>
+                      <p className="mt-2 text-sm font-semibold text-white/80">
+                        Inglizcha: <span className="font-extrabold text-white">{w.word}</span>
                       </p>
                     )}
 
                     {w.example && (
-                      <p className="mt-3 rounded-xl bg-slate-50 p-2.5 text-xs italic leading-relaxed text-slate-600">
-                        “{w.example}”
+                      <div
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerSpeak(`ex-${w.id}`, w.example || '');
+                        }}
+                        title="Gapni eshitish uchun bosing"
+                        className={`mt-3 flex items-start justify-between gap-2 rounded-xl p-2.5 text-xs italic leading-relaxed transition ${
+                          isFlipped
+                            ? 'bg-white/10 text-white/85 hover:bg-white/15'
+                            : 'bg-slate-50 text-slate-600 hover:bg-emerald-50/70'
+                        } ${isSpeakingEx ? 'ring-2 ring-emerald-400' : ''}`}
+                      >
+                        <span>“{w.example}”</span>
+                        <Volume2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      </div>
+                    )}
+
+                    {mnemonic && (
+                      <p
+                        className={`mt-2.5 rounded-xl px-3 py-2 text-xs font-medium ${
+                          isFlipped
+                            ? 'bg-amber-400/15 text-amber-200'
+                            : 'bg-amber-50 text-amber-900'
+                        }`}
+                      >
+                        💡 {mnemonic}
                       </p>
                     )}
 
-                    <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px] font-semibold text-slate-400">
+                    <div
+                      className={`mt-4 flex items-center justify-between border-t pt-2.5 text-[11px] font-semibold ${
+                        isFlipped
+                          ? 'border-white/10 text-white/55'
+                          : 'border-slate-100 text-slate-400'
+                      }`}
+                    >
                       <span>
-                        Ketma-ket: <b className="text-slate-700">{streak}/{STREAK_TARGET}</b>
+                        Ketma-ket: <b>{streak}/{LEARN_STREAK}</b>
                         {(w.wrong_count || 0) > 0 && (
-                          <span className="ml-2 text-rose-600">· Xato: {w.wrong_count}</span>
+                          <span className="ml-2 text-rose-500">· Xato: {w.wrong_count}</span>
                         )}
                       </span>
-                      <span className="inline-flex items-center gap-1 text-slate-500">
+                      <span className="inline-flex items-center gap-1">
                         <RotateCw className="h-3 w-3" />
                         {isFlipped ? 'Old tomon' : 'Aylantirish'}
                       </span>
@@ -584,58 +877,82 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
         </div>
       )}
 
-      {/* Yozish testi va Diktant rejimi */}
+      {/* Yozish testi / Diktant / Bo'sh joy / Takrorlash rejimlar */}
       {mode !== 'cards' && (
         <div className="mx-auto max-w-xl">
           {!active ? (
             <div className="rounded-2xl border border-white/15 bg-white/5 p-10 text-center text-white/75">
-              {dayNumber}-kun uchun so‘zlar topilmadi. Avval so‘z qo‘shing.
+              Bu rejim uchun hozircha mos so‘zlar topilmadi.
             </div>
           ) : (
             <form
               onSubmit={checkAnswer}
-              className="rich-card space-y-5 rounded-3xl border border-slate-200 bg-white p-7 text-center text-slate-900 sm:p-8"
+              className="rich-card space-y-5 rounded-3xl border border-white/15 bg-[#091b3f] p-7 text-center text-white sm:p-8"
             >
-              <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-slate-400">
+              <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-white/55">
                 <span>
-                  {mode === 'dictation' ? 'Diktant rejimi' : 'Yozish testi'} · {(index % queue.length) + 1}/{queue.length}
+                  {mode === 'dictation'
+                    ? 'Diktant'
+                    : mode === 'cloze'
+                      ? 'Bo‘sh joy'
+                      : mode === 'review'
+                        ? `Takrorlash (SR ${Math.max(1, getSrLevel(active))}/5)`
+                        : 'Yozish testi'}{' '}
+                  · {(index % queue.length) + 1}/{queue.length}
                 </span>
                 <span>
-                  Sessiya: {sessionRight}/{sessionAsked} · Ketma-ket: {Math.min(STREAK_TARGET, active.correct_streak || 0)}/{STREAK_TARGET}
+                  Sessiya: {sessionRight}/{sessionAsked} · Ketma-ket:{' '}
+                  {Math.min(LEARN_STREAK, active.correct_streak || 0)}/{LEARN_STREAK}
                 </span>
               </div>
 
-              {mode === 'dictation' && (
+              {(mode === 'dictation' || mode === 'review') && (
                 <button
                   type="button"
                   aria-label="So‘zni eshitish"
-                  onClick={() => handleSpeak(active.id, active.word)}
-                  className="mx-auto inline-flex cursor-pointer items-center gap-2 rounded-full bg-red-600 px-6 py-4 text-white shadow-lg shadow-red-600/30 transition hover:scale-105 hover:bg-red-500"
+                  onClick={() => triggerSpeak(`active-${active.id}`, active.word)}
+                  className="mx-auto inline-flex cursor-pointer items-center gap-2 rounded-full bg-red-600 px-6 py-3.5 text-white shadow-lg shadow-red-950/50 transition hover:scale-105 hover:bg-red-500"
                 >
-                  <Volume2 className="h-7 w-7" />
-                  <span className="text-sm font-bold uppercase tracking-wider">Qayta eshitish</span>
+                  <Volume2 className="h-6 w-6" />
+                  <span className="text-xs font-bold uppercase tracking-wider">Eshitish</span>
                 </button>
               )}
 
-              {mode === 'typing' && (
+              {mode !== 'dictation' && (
                 <div>
-                  <p className="text-xs font-bold uppercase tracking-widest text-slate-400">
-                    Tarjimasi
-                  </p>
-                  <p className="mt-1 text-3xl font-extrabold text-red-600">{active.translation}</p>
+                  <p className="text-xs font-bold uppercase tracking-widest text-white/45">Tarjimasi</p>
+                  <p className="mt-1 text-3xl font-extrabold text-emerald-300">{active.translation}</p>
                 </div>
               )}
 
-              {mode === 'typing' && maskedExample && (
-                <p className="rounded-xl bg-slate-50 px-4 py-2.5 text-sm italic text-slate-600">
-                  “{maskedExample}”
-                </p>
+              {clozeParts && (
+                <div className="rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm italic text-white/90">
+                  <span>{clozeParts.before}</span>
+                  <span className="mx-1 inline-block min-w-[70px] border-b-2 border-emerald-400 font-bold not-italic text-emerald-300">
+                    ______
+                  </span>
+                  <span>{clozeParts.after}</span>
+                </div>
+              )}
+
+              {mode === 'typing' && active.example && !clozeParts && (
+                <div
+                  onClick={() => triggerSpeak(`hint-ex-${active.id}`, active.example || '')}
+                  className="cursor-pointer rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm italic text-white/80 hover:bg-white/10"
+                >
+                  “{active.example}”
+                </div>
               )}
 
               {hint && (
-                <p className="rounded-xl bg-amber-50 px-4 py-2 text-sm font-bold text-amber-900">
-                  Maslahat: <span className="font-mono">{active.word[0]}</span>… ({active.word.length} belgi)
-                </p>
+                <div className="space-y-1 rounded-2xl border border-amber-400/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+                  <p className="font-bold">
+                    Boshlanishi: <span className="font-mono text-amber-300">{active.word[0]}</span>… ({active.word.length} belgi)
+                  </p>
+                  {metaMap[active.id]?.mnemonic && (
+                    <p className="text-xs text-amber-200/90">💡 {metaMap[active.id]?.mnemonic}</p>
+                  )}
+                </div>
               )}
 
               <input
@@ -644,51 +961,65 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                 value={input}
                 onChange={(e) => {
                   setInput(e.target.value);
-                  if (result !== 'idle') setResult('idle');
+                  if (feedback.kind !== 'idle') setFeedback({ kind: 'idle', message: '' });
                 }}
                 placeholder="Inglizcha so‘zni yozing..."
                 className={`w-full rounded-2xl border-4 px-4 py-4 text-center text-2xl font-extrabold tracking-wide text-slate-900 transition focus:outline-none ${
-                  result === 'correct'
-                    ? 'border-emerald-500 bg-emerald-50/40'
-                    : result === 'wrong'
-                      ? 'border-rose-600 bg-rose-50/40'
-                      : 'border-slate-200 bg-slate-50/60 focus:border-red-600 focus:bg-white'
+                  feedback.kind === 'correct'
+                    ? 'border-emerald-400 bg-emerald-50'
+                    : feedback.kind === 'near'
+                      ? 'border-amber-400 bg-amber-50'
+                      : feedback.kind === 'wrong'
+                        ? 'border-rose-500 bg-rose-50'
+                        : 'border-white/20 bg-white focus:border-red-500'
                 }`}
               />
 
-              {result === 'wrong' && (
-                <p className="text-sm font-semibold text-rose-600">
-                  To‘g‘ri javob: <b className="text-base text-slate-900">{active.word}</b> ({active.translation})
-                </p>
-              )}
-
-              {result === 'correct' && (
-                <p className="text-sm font-bold text-emerald-600">
-                  To‘g‘ri! ({active.word} — {active.translation})
-                </p>
+              {feedback.kind !== 'idle' && (
+                <div
+                  className={`rounded-2xl px-4 py-3 text-sm font-bold ${
+                    feedback.kind === 'correct'
+                      ? 'bg-emerald-500/15 text-emerald-200'
+                      : feedback.kind === 'near'
+                        ? 'bg-amber-500/15 text-amber-200'
+                        : 'bg-rose-500/15 text-rose-200'
+                  }`}
+                >
+                  <p>{feedback.message}</p>
+                  {active.example && (
+                    <button
+                      type="button"
+                      onClick={() => triggerSpeak(`res-ex-${active.id}`, active.example || '')}
+                      className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 text-xs font-semibold text-white hover:bg-white/20"
+                    >
+                      <Volume2 className="h-3.5 w-3.5 text-emerald-300" />
+                      <span>Misol gapni eshitish</span>
+                    </button>
+                  )}
+                </div>
               )}
 
               <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                 <button
                   type="button"
                   onClick={() => setHint(true)}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-slate-100 px-4 py-3 text-xs font-bold uppercase tracking-wide text-slate-700 transition hover:bg-slate-200"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-4 py-3 text-xs font-bold uppercase tracking-wide text-white transition hover:bg-white/20"
                 >
-                  <HelpCircle className="h-4 w-4" />
+                  <HelpCircle className="h-4 w-4 text-amber-300" />
                   <span>Yordam</span>
                 </button>
 
                 <button
                   type="submit"
-                  className="cursor-pointer rounded-full bg-red-600 px-8 py-3 text-sm font-bold uppercase tracking-wide text-white shadow-lg shadow-red-600/25 transition hover:bg-red-500 active:scale-95"
+                  className="cursor-pointer rounded-full bg-red-600 px-8 py-3 text-sm font-bold uppercase tracking-wide text-white shadow-lg shadow-red-950/50 transition hover:bg-red-500 active:scale-95"
                 >
-                  {result === 'idle' ? 'Tekshirish' : 'Keyingisi →'}
+                  {feedback.kind === 'idle' ? 'Tekshirish' : 'Keyingisi →'}
                 </button>
 
                 <button
                   type="button"
                   onClick={() => goNextQuestion(1)}
-                  className="cursor-pointer rounded-full bg-slate-100 px-5 py-3 text-xs font-bold uppercase tracking-wide text-slate-700 transition hover:bg-slate-200"
+                  className="cursor-pointer rounded-full border border-white/15 bg-white/10 px-5 py-3 text-xs font-bold uppercase tracking-wide text-white transition hover:bg-white/20"
                 >
                   O‘tkazish
                 </button>
