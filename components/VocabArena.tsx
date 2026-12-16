@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Globe,
   Headphones,
   HelpCircle,
   Keyboard,
@@ -29,7 +30,7 @@ type Props = {
   onWordsUpdated: () => void;
 };
 
-type Mode = 'cards' | 'typing' | 'dictation' | 'cloze' | 'review';
+type Mode = 'cards' | 'typing' | 'dictation' | 'cloze' | 'all_review' | 'review';
 type FilterKind = 'all' | 'new' | 'done' | 'hard' | 'due';
 
 type WordExtraMeta = {
@@ -154,11 +155,21 @@ function getClozeParts(w: VocabWord | undefined): { before: string; after: strin
   };
 }
 
+function shuffleList<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) {
   const { notify } = useDay();
 
   const [nowTs, setNowTs] = useState<number>(0);
   const [metaMap, setMetaMap] = useState<Record<string, WordExtraMeta>>(() => loadMetaMap());
+  const [passedLearnedWords, setPassedLearnedWords] = useState<VocabWord[]>([]);
   const [mode, setMode] = useState<Mode>('cards');
   const [filter, setFilter] = useState<FilterKind>('all');
   const [search, setSearch] = useState('');
@@ -167,6 +178,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
   const [speakingKey, setSpeakingKey] = useState<string | null>(null);
 
   const [index, setIndex] = useState(0);
+  const [allReviewOrder, setAllReviewOrder] = useState<VocabWord[]>([]);
   const [input, setInput] = useState('');
   const [feedback, setFeedback] = useState<{
     kind: 'idle' | 'correct' | 'near' | 'wrong';
@@ -189,6 +201,22 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
     }, 60_000);
     return () => window.clearInterval(id);
   }, []);
+
+  const loadPassedLearnedWords = useCallback(async () => {
+    const res = await supabase
+      .from('vocabulary_words')
+      .select('*')
+      .lte('day_number', dayNumber)
+      .eq('learned', true)
+      .order('day_number', { ascending: true });
+    if (!res.error && res.data) {
+      setPassedLearnedWords(res.data as VocabWord[]);
+    }
+  }, [dayNumber]);
+
+  useEffect(() => {
+    loadPassedLearnedWords();
+  }, [loadPassedLearnedWords, words]);
 
   useEffect(() => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -236,6 +264,11 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
   const learnedCount = useMemo(() => words.filter((w) => w.learned).length, [words]);
   const hardCount = useMemo(() => words.filter((w) => (w.wrong_count || 0) > 0).length, [words]);
 
+  const learnedPassedPool = useMemo(() => {
+    if (passedLearnedWords.length > 0) return passedLearnedWords;
+    return words.filter((w) => w.learned && w.day_number <= dayNumber);
+  }, [passedLearnedWords, words, dayNumber]);
+
   const sorted = useMemo(() => {
     return [...words].sort(
       (a, b) =>
@@ -246,6 +279,10 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
   }, [words]);
 
   const queue = useMemo(() => {
+    if (mode === 'all_review') {
+      if (allReviewOrder.length > 0) return allReviewOrder;
+      return shuffleList(learnedPassedPool);
+    }
     if (mode === 'review') {
       if (dueWords.length > 0) return dueWords;
       const learnedList = sorted.filter((w) => w.learned);
@@ -259,7 +296,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
     }
     const unlearned = sorted.filter((w) => !w.learned);
     return unlearned.length > 0 ? unlearned : sorted;
-  }, [mode, dueWords, sorted]);
+  }, [mode, allReviewOrder, learnedPassedPool, dueWords, sorted]);
 
   const active = queue.length > 0 ? queue[index % queue.length] : undefined;
 
@@ -321,7 +358,6 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
     }
 
     setError('');
-    onWordsUpdated();
     return true;
   };
 
@@ -348,6 +384,8 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
         });
         notify(`"${w.word}" qolgan so‘zlarga qaytarildi`, 'info');
       }
+      onWordsUpdated();
+      loadPassedLearnedWords();
     }
   };
 
@@ -358,6 +396,25 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
     setHint(false);
   }, []);
 
+  const selectMode = (nextMode: Mode) => {
+    if (nextMode === 'all_review') {
+      const pool = shuffleList(learnedPassedPool);
+      if (pool.length === 0) {
+        notify(`1–${dayNumber}-kunlarda hali yodlangan so‘z yo‘q`, 'info');
+        return;
+      }
+      setAllReviewOrder(pool);
+    }
+
+    setMode(nextMode);
+    setIndex(0);
+    setInput('');
+    setFeedback({ kind: 'idle', message: '' });
+    setHint(false);
+    setSessionRight(0);
+    setSessionAsked(0);
+  };
+
   const checkAnswer = useCallback(
     async (e?: React.FormEvent) => {
       if (e) e.preventDefault();
@@ -366,6 +423,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
       if (feedback.kind !== 'idle') {
         const shouldKeepIndex =
           feedback.kind === 'correct' &&
+          mode !== 'all_review' &&
           !active.learned &&
           (active.correct_streak || 0) + (hint ? 0 : 1) >= LEARN_STREAK;
         goNextQuestion(shouldKeepIndex ? 0 : 1);
@@ -388,6 +446,25 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
       if (isExact) {
         setSessionRight((c) => c + 1);
         triggerSpeak(`quiz-${active.id}`, active.word);
+
+        if (mode === 'all_review') {
+          const curLvl = Math.max(1, getSrLevel(active));
+          const nextLvl = Math.min(SR_INTERVALS.length - 1, curLvl + 1);
+          updateMeta(active.id, {
+            srLevel: nextLvl,
+            lastReview: Date.now(),
+            nextReview: Date.now() + SR_INTERVALS[nextLvl] * DAY_MS,
+          });
+          setFeedback({
+            kind: 'correct',
+            message: `To‘g‘ri! (${active.day_number}-kun · ${active.word} — ${active.translation})`,
+          });
+          notify(`To‘g‘ri! (${active.day_number}-kun yodlangan so‘zi)`, 'success');
+          await saveWordPatch(active, {
+            review_count: (active.review_count || 0) + 1,
+          });
+          return;
+        }
 
         if (mode === 'review' && active.learned) {
           const curLvl = Math.max(1, getSrLevel(active));
@@ -435,18 +512,15 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
           notify(`To‘g‘ri! (${Math.min(LEARN_STREAK, nextStreak)}/${LEARN_STREAK})`, 'success');
         }
 
-        window.setTimeout(async () => {
-          const ok = await saveWordPatch(active, {
-            correct_streak: nextStreak,
-            review_count: (active.review_count || 0) + 1,
-            ...(justLearned ? { learned: true, learned_at: new Date().toISOString() } : {}),
-          });
-          if (ok) {
-            goNextQuestion(justLearned ? 0 : 1);
-          } else {
-            setFeedback({ kind: 'idle', message: '' });
-          }
-        }, 700);
+        const ok = await saveWordPatch(active, {
+          correct_streak: nextStreak,
+          review_count: (active.review_count || 0) + 1,
+          ...(justLearned ? { learned: true, learned_at: new Date().toISOString() } : {}),
+        });
+        if (ok) {
+          onWordsUpdated();
+          loadPassedLearnedWords();
+        }
         return;
       }
 
@@ -460,7 +534,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
       }
 
       triggerSpeak(`quiz-${active.id}`, active.word);
-      if (mode === 'review' && active.learned) {
+      if ((mode === 'review' || mode === 'all_review') && active.learned) {
         updateMeta(active.id, {
           srLevel: 0,
           nextReview: Date.now(),
@@ -471,12 +545,16 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
           message: `Noto‘g‘ri. To‘g‘ri javob: ${active.word} — so‘z qolgan so‘zlarga qaytdi`,
         });
         notify(`"${active.word}" qolgan so‘zlarga qaytarildi`, 'error');
-        await saveWordPatch(active, {
+        const ok = await saveWordPatch(active, {
           learned: false,
           learned_at: null,
           correct_streak: 0,
           wrong_count: (active.wrong_count || 0) + 1,
         });
+        if (ok) {
+          onWordsUpdated();
+          loadPassedLearnedWords();
+        }
         return;
       }
 
@@ -485,12 +563,27 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
         message: `Noto‘g‘ri. To‘g‘ri javob: ${active.word} (${active.translation})`,
       });
       notify(`Noto‘g‘ri: ${active.word}`, 'error');
-      await saveWordPatch(active, {
+      const ok = await saveWordPatch(active, {
         correct_streak: 0,
         wrong_count: (active.wrong_count || 0) + 1,
       });
+      if (ok) {
+        onWordsUpdated();
+      }
     },
-    [active, feedback.kind, input, mode, hint, goNextQuestion, notify, getSrLevel, updateMeta]
+    [
+      active,
+      feedback.kind,
+      input,
+      mode,
+      hint,
+      goNextQuestion,
+      notify,
+      getSrLevel,
+      updateMeta,
+      onWordsUpdated,
+      loadPassedLearnedWords,
+    ]
   );
 
   useEffect(() => {
@@ -545,6 +638,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
     setAdding(false);
     notify(`${rows.length} ta yangi so‘z bazaga qo‘shildi`, 'success');
     onWordsUpdated();
+    loadPassedLearnedWords();
   };
 
   const progressPct = words.length > 0 ? Math.round((learnedCount / words.length) * 100) : 0;
@@ -552,20 +646,20 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
 
   return (
     <section className="space-y-7">
-      <div className="rich-card rounded-2xl border border-white/15 bg-white/5 p-6 backdrop-blur-md">
+      <div className="rich-card rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-[#0a2540]/90 to-[#0d3b2e]/90 p-6 backdrop-blur-md">
         <div className="text-center">
-          <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-4 py-1 text-xs font-bold uppercase tracking-widest text-emerald-300">
-            <BookOpen className="h-3.5 w-3.5" /> Kunlik 40 ta lug‘at · 3/3 ketma-ketlik · 1→30 kun takrorlash
+          <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-4 py-1 text-xs font-bold uppercase tracking-widest text-emerald-300">
+            <BookOpen className="h-3.5 w-3.5" /> Kunlik 40 ta lug‘at · 3/3 ketma-ketlik · Yodlanganlar takrori
           </span>
           <h1 className="mt-3 text-3xl font-bold uppercase tracking-tight text-white sm:text-4xl">
             {dayNumber}-kun lug‘ati
           </h1>
           <p className="mt-2 text-lg text-white/85">
             <b className="text-amber-300">{learnedCount}</b> / {words.length} so‘z yodlandi ({progressPct}%)
-            {dueWords.length > 0 && (
+            {learnedPassedPool.length > 0 && (
               <>
                 {' '}
-                · <b className="text-emerald-300">{dueWords.length}</b> ta takrorlash vaqti kelgan
+                · O‘tilgan kunlarda yodlangan: <b className="text-emerald-300">{learnedPassedPool.length}</b> ta
               </>
             )}
           </p>
@@ -573,39 +667,35 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
           <div className="mx-auto mt-4 max-w-xl">
             <div className="h-2.5 overflow-hidden rounded-full bg-white/10">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-red-600 via-amber-400 to-emerald-400 transition-all duration-500"
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 via-teal-300 to-amber-300 transition-all duration-500"
                 style={{ width: `${progressPct}%` }}
               />
             </div>
           </div>
         </div>
 
-        <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
           {(
             [
               ['cards', 'Kartochkalar', Layers],
               ['typing', 'Yozish testi', Keyboard],
               ['dictation', 'Diktant', Headphones],
               ['cloze', 'Bo‘sh joy', FileText],
-              ['review', `Takrorlash (${dueWords.length})`, RefreshCw],
+              ['review', `SR (${dueWords.length})`, RefreshCw],
+              ['all_review', `Umumiy takrorlash (${learnedPassedPool.length})`, Globe],
             ] as const
           ).map(([m, label, Icon]) => (
             <button
               key={m}
               type="button"
-              onClick={() => {
-                setMode(m);
-                setSessionRight(0);
-                setSessionAsked(0);
-                goNextQuestion(0);
-              }}
-              className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-4 py-2.5 text-xs font-bold uppercase tracking-wide transition sm:text-sm ${
+              onClick={() => selectMode(m)}
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-bold uppercase tracking-wide transition ${
                 mode === m
-                  ? 'bg-red-600 text-white shadow-lg shadow-red-950/50'
-                  : 'border border-white/15 bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
+                  ? 'bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-950/50'
+                  : 'border border-white/15 bg-white/10 text-white/85 hover:bg-white/20 hover:text-white'
               }`}
             >
-              <Icon className="h-4 w-4" />
+              <Icon className="h-3.5 w-3.5" />
               <span>{label}</span>
             </button>
           ))}
@@ -613,13 +703,13 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
           <button
             type="button"
             onClick={() => setAdding((v) => !v)}
-            className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-4 py-2.5 text-xs font-bold uppercase tracking-wide transition sm:text-sm ${
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-bold uppercase tracking-wide transition ${
               adding
-                ? 'bg-emerald-600 text-white shadow-lg'
-                : 'border border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                ? 'bg-amber-400 text-slate-950 shadow-lg'
+                : 'border border-amber-300/35 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
             }`}
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-3.5 w-3.5" />
             <span>So‘z qo‘shish</span>
           </button>
         </div>
@@ -632,11 +722,11 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
       )}
 
       {adding && (
-        <div className="rich-card rounded-2xl border-l-8 border-emerald-500 bg-white p-6 text-slate-800">
-          <h2 className="text-lg font-bold text-slate-900">
+        <div className="rich-card rounded-2xl border border-emerald-400/35 bg-gradient-to-br from-[#0a2540] to-[#0d3b2e] p-6 text-white">
+          <h2 className="text-lg font-bold text-emerald-300">
             {dayNumber}-kun uchun so‘zlarni ommaviy qo‘shish
           </h2>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 text-xs text-white/65">
             Har qatorga <b>so‘z - tarjima</b> (ixtiyoriy: <b>- misol gap</b>) ko‘rinishida yozing.
           </p>
           <textarea
@@ -644,13 +734,13 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
             value={bulk}
             onChange={(e) => setBulk(e.target.value)}
             placeholder={'inevitable - muqarrar - Change is inevitable.\nresilient - chidamli - She is resilient.'}
-            className="mt-3 w-full rounded-xl border-2 border-slate-200 bg-slate-50/70 p-3.5 text-sm text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+            className="mt-3 w-full rounded-xl border border-white/15 bg-slate-950/60 p-3.5 text-sm text-white placeholder:text-white/35 focus:border-emerald-400 focus:outline-none"
           />
           <div className="mt-3 flex items-center justify-end gap-3">
             <button
               type="button"
               onClick={() => setAdding(false)}
-              className="cursor-pointer rounded-full border border-slate-200 bg-slate-100 px-5 py-2 text-sm font-bold text-slate-700 hover:bg-slate-200"
+              className="cursor-pointer rounded-full border border-white/15 bg-white/10 px-5 py-2 text-sm font-bold text-white/80 hover:bg-white/20"
             >
               Bekor qilish
             </button>
@@ -658,7 +748,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
               type="button"
               disabled={savingBulk}
               onClick={handleBulkAdd}
-              className="cursor-pointer rounded-full bg-emerald-600 px-6 py-2 text-sm font-bold text-white shadow transition hover:bg-emerald-500 disabled:opacity-50"
+              className="cursor-pointer rounded-full bg-emerald-500 px-6 py-2 text-sm font-bold text-slate-950 shadow transition hover:bg-emerald-400 disabled:opacity-50"
             >
               {savingBulk ? 'Saqlanmoqda...' : 'Bazaga qo‘shish'}
             </button>
@@ -685,7 +775,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                   onClick={() => setFilter(key)}
                   className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-bold uppercase tracking-wide transition ${
                     filter === key
-                      ? 'bg-red-600 text-white shadow'
+                      ? 'bg-emerald-500 text-slate-950 shadow'
                       : 'bg-white/10 text-white/75 hover:bg-white/20 hover:text-white'
                   }`}
                 >
@@ -706,13 +796,13 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
               </button>
 
               <div className="relative">
-                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-white/45" />
                 <input
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="So‘z qidirish..."
-                  className="rounded-full border border-white/20 bg-white py-1.5 pl-9 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-red-500 focus:outline-none"
+                  className="rounded-full border border-white/15 bg-slate-950/60 py-1.5 pl-9 pr-4 text-sm text-white placeholder:text-white/40 focus:border-emerald-400 focus:outline-none"
                 />
               </div>
             </div>
@@ -736,23 +826,17 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                   <div
                     key={w.id}
                     onClick={() => toggleFlip(w.id)}
-                    className={`rich-card group flex min-h-[210px] cursor-pointer flex-col justify-between rounded-2xl border-b-4 p-5 transition ${
+                    className={`rich-card group flex min-h-[210px] cursor-pointer flex-col justify-between rounded-2xl border p-5 transition ${
                       isFlipped
-                        ? 'border-emerald-500 bg-gradient-to-br from-[#08261d] to-[#06152b] text-white'
+                        ? 'border-emerald-400/60 bg-gradient-to-br from-[#061c2e] via-[#072923] to-[#04111c] text-white'
                         : w.learned
-                          ? 'border-emerald-500 bg-white text-slate-900'
-                          : 'border-red-600 bg-white text-slate-900'
+                          ? 'border-emerald-400/50 bg-gradient-to-br from-[#0a2540] to-[#0d3b2e] text-white'
+                          : 'border-emerald-400/25 bg-gradient-to-br from-[#0a2540] to-[#071928] text-white'
                     }`}
                   >
                     <div>
                       <div className="flex items-start justify-between gap-2">
-                        <span
-                          className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
-                            isFlipped
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-slate-100 text-slate-500'
-                          }`}
-                        >
+                        <span className="inline-block rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
                           {w.category || `${dayNumber}-kun`}
                           {w.learned && srLvl > 0 ? ` · SR ${srLvl}/${SR_INTERVALS.length - 1}` : ''}
                         </span>
@@ -762,12 +846,10 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                             type="button"
                             aria-label="So‘z talaffuzini eshitish"
                             onClick={() => triggerSpeak(`word-${w.id}`, w.word)}
-                            className={`cursor-pointer rounded-full p-2 transition ${
+                            className={`cursor-pointer rounded-full border border-emerald-400/35 px-2.5 py-1.5 text-emerald-300 transition ${
                               isSpeakingWord
-                                ? 'bg-emerald-500 text-white ring-4 ring-emerald-400/30'
-                                : isFlipped
-                                  ? 'bg-white/10 text-emerald-300 hover:bg-white/20'
-                                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                ? 'bg-emerald-500 text-slate-950 ring-4 ring-emerald-400/30'
+                                : 'bg-emerald-500/15 hover:bg-emerald-500/30'
                             }`}
                           >
                             <Volume2 className="h-4 w-4" />
@@ -777,12 +859,10 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                             type="button"
                             title="Assotsiatsiya (💡)"
                             onClick={() => handleEditMnemonic(w)}
-                            className={`cursor-pointer rounded-full p-2 transition ${
+                            className={`cursor-pointer rounded-full border p-2 transition ${
                               mnemonic
-                                ? 'bg-amber-400/25 text-amber-300'
-                                : isFlipped
-                                  ? 'bg-white/10 text-white/70 hover:bg-white/20'
-                                  : 'bg-slate-100 text-slate-600 hover:bg-amber-50 hover:text-amber-700'
+                                ? 'border-amber-300/50 bg-amber-400/25 text-amber-200'
+                                : 'border-white/15 bg-white/10 text-white/75 hover:border-amber-300/40 hover:text-amber-200'
                             }`}
                           >
                             <Lightbulb className="h-4 w-4" />
@@ -792,12 +872,10 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                             type="button"
                             aria-label={w.learned ? 'Yodlanmagan deb belgilash' : 'Yodlandi deb belgilash'}
                             onClick={() => handleToggleLearned(w)}
-                            className={`cursor-pointer rounded-full p-2 transition ${
+                            className={`cursor-pointer rounded-full border p-2 transition ${
                               w.learned
-                                ? 'bg-emerald-600 text-white shadow'
-                                : isFlipped
-                                  ? 'bg-white/10 text-white hover:bg-emerald-500'
-                                  : 'bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700'
+                                ? 'border-emerald-300 bg-emerald-500 text-slate-950 shadow'
+                                : 'border-white/15 bg-white/10 text-white/80 hover:border-emerald-400/40 hover:bg-emerald-500/25 hover:text-emerald-200'
                             }`}
                           >
                             <Check className="h-4 w-4" />
@@ -807,11 +885,11 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
 
                       {!isFlipped ? (
                         <div className="py-5 text-center">
-                          <h3 className="text-3xl font-extrabold tracking-tight text-slate-900">
+                          <h3 className="text-3xl font-extrabold tracking-tight text-white">
                             {w.word}
                           </h3>
                           {revealFrontTranslation && (
-                            <p className="mt-2 text-base font-bold text-red-600">
+                            <p className="mt-2 text-base font-bold text-emerald-300">
                               {w.translation}
                             </p>
                           )}
@@ -832,7 +910,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                                 triggerSpeak(`ex-${w.id}`, w.example || '');
                               }}
                               title="Gapni eshitish uchun bosing"
-                              className={`mt-3 flex items-start justify-between gap-2 rounded-xl bg-white/10 p-2.5 text-xs italic leading-relaxed text-white/90 transition hover:bg-white/15 ${
+                              className={`mt-3 flex items-start justify-between gap-2 rounded-xl border border-emerald-400/25 bg-slate-950/45 p-2.5 text-xs italic leading-relaxed text-white/90 transition hover:bg-slate-950/70 ${
                                 isSpeakingEx ? 'ring-2 ring-emerald-400' : ''
                               }`}
                             >
@@ -842,7 +920,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                           )}
 
                           {mnemonic && (
-                            <p className="mt-2.5 rounded-xl bg-amber-400/15 px-3 py-2 text-xs font-medium text-amber-200">
+                            <p className="mt-2.5 rounded-xl border border-amber-300/30 bg-amber-400/15 px-3 py-2 text-xs font-medium text-amber-200">
                               💡 {mnemonic}
                             </p>
                           )}
@@ -850,22 +928,16 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                       )}
                     </div>
 
-                    <div
-                      className={`mt-4 flex items-center justify-between border-t pt-2.5 text-[11px] font-semibold ${
-                        isFlipped
-                          ? 'border-white/10 text-white/55'
-                          : 'border-slate-100 text-slate-400'
-                      }`}
-                    >
+                    <div className="mt-4 flex items-center justify-between border-t border-white/10 pt-2.5 text-[11px] font-semibold text-white/55">
                       <span>
-                        Ketma-ket: <b>{streak}/{LEARN_STREAK}</b>
+                        Ketma-ket: <b className="text-emerald-300">{streak}/{LEARN_STREAK}</b>
                         {(w.wrong_count || 0) > 0 && (
-                          <span className="ml-2 text-rose-500">· Xato: {w.wrong_count}</span>
+                          <span className="ml-2 text-rose-400">· Xato: {w.wrong_count}</span>
                         )}
                       </span>
-                      <span className="inline-flex items-center gap-1">
+                      <span className="inline-flex items-center gap-1 text-white/45">
                         <RotateCw className="h-3 w-3" />
-                        {isFlipped ? 'Tarjima uchun bosing ↩' : 'Tarjima uchun bosing ↩'}
+                        {isFlipped ? 'Old tomon ↩' : 'Tarjima uchun bosing ↩'}
                       </span>
                     </div>
                   </div>
@@ -876,7 +948,6 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
         </div>
       )}
 
-      {/* Yozish testi / Diktant / Bo'sh joy / Takrorlash rejimlar */}
       {mode !== 'cards' && (
         <div className="mx-auto max-w-xl">
           {!active ? (
@@ -886,17 +957,19 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
           ) : (
             <form
               onSubmit={checkAnswer}
-              className="rich-card space-y-5 rounded-3xl border border-white/15 bg-[#091b3f] p-7 text-center text-white sm:p-8"
+              className="rich-card space-y-5 rounded-3xl border border-emerald-400/30 bg-gradient-to-br from-[#0a2540] to-[#071928] p-7 text-center text-white sm:p-8"
             >
-              <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-white/55">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider text-white/55">
                 <span>
-                  {mode === 'dictation'
-                    ? 'Diktant'
-                    : mode === 'cloze'
-                      ? 'Bo‘sh joy'
-                      : mode === 'review'
-                        ? `Takrorlash (SR ${Math.max(1, getSrLevel(active))}/5)`
-                        : 'Yozish testi'}{' '}
+                  {mode === 'all_review'
+                    ? `Umumiy takrorlash (${active.day_number}-kun · yodlangan)`
+                    : mode === 'dictation'
+                      ? 'Diktant'
+                      : mode === 'cloze'
+                        ? 'Bo‘sh joy'
+                        : mode === 'review'
+                          ? `SR (${Math.max(1, getSrLevel(active))}/5)`
+                          : 'Yozish testi'}{' '}
                   · {(index % queue.length) + 1}/{queue.length}
                 </span>
                 <span>
@@ -910,7 +983,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                   type="button"
                   aria-label="So‘zni eshitish"
                   onClick={() => triggerSpeak(`active-${active.id}`, active.word)}
-                  className="mx-auto inline-flex cursor-pointer items-center gap-2 rounded-full bg-red-600 px-6 py-3.5 text-white shadow-lg shadow-red-950/50 transition hover:scale-105 hover:bg-red-500"
+                  className="mx-auto inline-flex cursor-pointer items-center gap-2 rounded-full bg-emerald-500 px-6 py-3.5 text-slate-950 shadow-lg shadow-emerald-950/50 transition hover:scale-105 hover:bg-emerald-400"
                 >
                   <Volume2 className="h-6 w-6" />
                   <span className="text-xs font-bold uppercase tracking-wider">Eshitish</span>
@@ -970,7 +1043,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
                       ? 'border-amber-400 bg-amber-50'
                       : feedback.kind === 'wrong'
                         ? 'border-rose-500 bg-rose-50'
-                        : 'border-white/20 bg-white focus:border-red-500'
+                        : 'border-white/20 bg-white focus:border-emerald-400'
                 }`}
               />
 
@@ -1010,7 +1083,7 @@ export default function VocabArena({ words, dayNumber, onWordsUpdated }: Props) 
 
                 <button
                   type="submit"
-                  className="cursor-pointer rounded-full bg-red-600 px-8 py-3 text-sm font-bold uppercase tracking-wide text-white shadow-lg shadow-red-950/50 transition hover:bg-red-500 active:scale-95"
+                  className="cursor-pointer rounded-full bg-emerald-500 px-8 py-3 text-sm font-bold uppercase tracking-wide text-slate-950 shadow-lg shadow-emerald-950/50 transition hover:bg-emerald-400 active:scale-95"
                 >
                   {feedback.kind === 'idle' ? 'Tekshirish' : 'Keyingisi →'}
                 </button>
