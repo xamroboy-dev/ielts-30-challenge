@@ -14,12 +14,21 @@ type UnitPatch = Partial<GrammarUnit> & {
   completed_at?: string | null;
 };
 
-function isOldPdfArtifact(line: string): boolean {
+function isCorruptedOrPdfLine(line: string): boolean {
   const s = line.trim();
   if (!s) return true;
   if (/^\[PDF:.*\]$/i.test(s) || /^\[.*—\s*\d+-kun\]$/i.test(s)) return true;
   if (/^---\s*\d+-bet\s*---$/i.test(s)) return true;
   if (/^(\d+(\.\d+)?\s+){4,}\d+(\.\d+)?/.test(s)) return true;
+
+  // PDF kodlari va buzilgan baytlarda ko'p uchraydigan maxsus belgilar
+  const weirdSymbols = s.match(/[=[\]{}|%~^\\<>`]/g) ?? [];
+  if (weirdSymbols.length >= 2) return true;
+
+  // Satrda oddiy bo'lmagan belgilar ulushi juda yuqori bo'lsa
+  const nonStandard = s.match(/[^A-Za-z0-9\u0400-\u04FF\s.,!?'"()\-:;/]/g) ?? [];
+  if (nonStandard.length >= 3) return true;
+
   return false;
 }
 
@@ -27,7 +36,7 @@ function parseSentences(raw: string | null | undefined): string[] {
   const lines = (raw ?? '')
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !isOldPdfArtifact(line));
+    .filter((line) => line.length > 0 && !isCorruptedOrPdfLine(line));
 
   return Array.from({ length: SENTENCES_PER_UNIT }, (_, i) => lines[i] ?? '');
 }
@@ -35,7 +44,7 @@ function parseSentences(raw: string | null | undefined): string[] {
 function serializeSentences(list: string[]): string {
   return list
     .map((s) => s.trim())
-    .filter((s) => s.length > 0 && !isOldPdfArtifact(s))
+    .filter((s) => s.length > 0 && !isCorruptedOrPdfLine(s))
     .join('\n');
 }
 
