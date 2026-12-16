@@ -2,7 +2,14 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import confetti from 'canvas-confetti';
-import { BookOpen, CheckCircle2, Sparkles } from 'lucide-react';
+import {
+  AlertCircle,
+  BarChart3,
+  BookOpen,
+  CheckCircle2,
+  FileText,
+  Sparkles,
+} from 'lucide-react';
 import { supabase, GrammarUnit } from '@/lib/supabase';
 import { useDay } from '@/components/Shell';
 
@@ -21,11 +28,9 @@ function isCorruptedOrPdfLine(line: string): boolean {
   if (/^---\s*\d+-bet\s*---$/i.test(s)) return true;
   if (/^(\d+(\.\d+)?\s+){4,}\d+(\.\d+)?/.test(s)) return true;
 
-  // PDF kodlari va buzilgan baytlarda ko'p uchraydigan maxsus belgilar
   const weirdSymbols = s.match(/[=[\]{}|%~^\\<>`]/g) ?? [];
   if (weirdSymbols.length >= 2) return true;
 
-  // Satrda oddiy bo'lmagan belgilar ulushi juda yuqori bo'lsa
   const nonStandard = s.match(/[^A-Za-z0-9\u0400-\u04FF\s.,!?'"()\-:;/]/g) ?? [];
   if (nonStandard.length >= 3) return true;
 
@@ -137,39 +142,134 @@ export default function Grammar() {
   const dayDoneCount = units.filter((u) => u.is_completed).length;
   const totalBookDone = allUnits.filter((u) => u.is_completed).length;
   const totalBookCount = Math.max(TOTAL_BOOK_UNITS, allUnits.length);
-  const overallPct = Math.min(100, Math.round((totalBookDone / totalBookCount) * 100));
+  const overallBookPct = Math.min(100, Math.round((totalBookDone / totalBookCount) * 100));
 
   const todayWrittenSentences = units.reduce((sum, u) => {
     const list = sentencesMap[u.id] ?? parseSentences(u.notes);
     return sum + list.filter((s) => s.trim().length > 0).length;
   }, 0);
+
   const dailySentenceTarget = Math.max(DAILY_SENTENCE_TARGET, units.length * SENTENCES_PER_UNIT);
+  const sentencesLeft = Math.max(0, dailySentenceTarget - todayWrittenSentences);
+  const unitsLeft = Math.max(0, units.length - dayDoneCount);
+  const sentencePct = Math.min(100, Math.round((todayWrittenSentences / dailySentenceTarget) * 100));
+  const dayUnitPct = units.length > 0 ? Math.round((dayDoneCount / units.length) * 100) : 0;
+
+  const incompleteUnits = units.filter((u) => {
+    const cnt = (sentencesMap[u.id] ?? parseSentences(u.notes)).filter((s) => s.trim().length > 0).length;
+    return !u.is_completed || cnt < SENTENCES_PER_UNIT;
+  });
+
+  const allDayGoalsDone =
+    units.length > 0 && unitsLeft === 0 && sentencesLeft === 0;
 
   return (
     <section className="space-y-7">
-      <div className="rich-card rounded-2xl border border-white/15 bg-white/5 p-6 text-center backdrop-blur-md">
-        <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-4 py-1 text-xs font-bold uppercase tracking-widest text-emerald-300">
-          <BookOpen className="h-3.5 w-3.5" /> Faxriddin Rahmatov · Har unitga 6 ta inglizcha gap
-        </span>
-        <h1 className="mt-3 text-3xl font-bold uppercase tracking-tight text-white sm:text-4xl">
-          {day}-kun grammatikasi
-        </h1>
-        <p className="mt-2 text-lg text-white/85">
-          Unitlar: <b className="text-amber-300">{dayDoneCount}</b> / {units.length} · Gaplar:{' '}
-          <b className="text-emerald-300">
-            {todayWrittenSentences} / {dailySentenceTarget}
-          </b>{' '}
-          · Kitob: <b>{totalBookDone} / {totalBookCount}</b> ({overallPct}%)
-        </p>
+      {/* Asosiy sarlavha va statistika */}
+      <div className="rich-card rounded-2xl border border-white/15 bg-white/5 p-6 backdrop-blur-md">
+        <div className="text-center">
+          <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-4 py-1 text-xs font-bold uppercase tracking-widest text-emerald-300">
+            <BookOpen className="h-3.5 w-3.5" /> Faxriddin Rahmatov · 30 kunlik reja
+          </span>
+          <h1 className="mt-3 text-3xl font-bold uppercase tracking-tight text-white sm:text-4xl">
+            {day}-kun grammatikasi
+          </h1>
+          <p className="mt-1.5 text-sm text-white/75">
+            Har unitdan 6 ta inglizcha gap · Kunlik maqsad: {dailySentenceTarget} ta gap va {units.length || 5} ta unit
+          </p>
+        </div>
 
-        <div className="mx-auto mt-4 max-w-xl">
-          <div className="h-2.5 overflow-hidden rounded-full bg-white/10">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-amber-300 transition-all duration-500"
-              style={{ width: `${Math.min(100, Math.round((todayWrittenSentences / dailySentenceTarget) * 100))}%` }}
-            />
+        {/* 3 ta asosiy statistika kartasi */}
+        <div className="mt-6 grid gap-4 sm:grid-cols-3">
+          <div className="rounded-2xl border border-white/10 bg-slate-950/45 p-4">
+            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-amber-300">
+              <span>Bugungi unitlar</span>
+              <BarChart3 className="h-4 w-4" />
+            </div>
+            <div className="mt-2 text-2xl font-bold text-white">
+              {dayDoneCount} / {units.length} <span className="text-sm font-semibold text-amber-300">({dayUnitPct}%)</span>
+            </div>
+            <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-amber-400 transition-all duration-500"
+                style={{ width: `${dayUnitPct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-white/10 bg-slate-950/45 p-4">
+            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-emerald-300">
+              <span>Bugungi gaplar</span>
+              <FileText className="h-4 w-4" />
+            </div>
+            <div className="mt-2 text-2xl font-bold text-white">
+              {todayWrittenSentences} / {dailySentenceTarget}{' '}
+              <span className="text-sm font-semibold text-emerald-300">({sentencePct}%)</span>
+            </div>
+            <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-emerald-400 transition-all duration-500"
+                style={{ width: `${sentencePct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-white/10 bg-slate-950/45 p-4">
+            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-sky-300">
+              <span>Kitob progressi</span>
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <div className="mt-2 text-2xl font-bold text-white">
+              {totalBookDone} / {totalBookCount}{' '}
+              <span className="text-sm font-semibold text-sky-300">({overallBookPct}%)</span>
+            </div>
+            <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-sky-400 transition-all duration-500"
+                style={{ width: `${overallBookPct}%` }}
+              />
+            </div>
           </div>
         </div>
+
+        {/* Eslatma bloki */}
+        {allDayGoalsDone ? (
+          <div className="mt-5 flex items-center gap-3 rounded-2xl border border-emerald-400/35 bg-emerald-500/15 p-4 text-sm text-emerald-100">
+            <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-300" />
+            <span>
+              <b>Zo‘r!</b> {day}-kun grammatika unitlari ({dayDoneCount}/{units.length}) va barcha{' '}
+              {dailySentenceTarget} ta inglizcha gap to‘liq yakunlandi.
+            </span>
+          </div>
+        ) : (
+          <div className="mt-5 rounded-2xl border border-amber-400/35 bg-amber-500/10 p-4 text-sm text-amber-100">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+              <div className="space-y-1.5">
+                <p className="font-bold text-amber-200">
+                  Eslatma ({day}-kun): Hali {sentencesLeft} ta gap va {unitsLeft} ta unit yakunlanmagan!
+                </p>
+                {incompleteUnits.length > 0 && (
+                  <p className="text-xs leading-relaxed text-amber-100/85">
+                    Qolgan ishlar:{' '}
+                    {incompleteUnits
+                      .map((u) => {
+                        const cnt = (sentencesMap[u.id] ?? parseSentences(u.notes)).filter(
+                          (s) => s.trim().length > 0
+                        ).length;
+                        const needGap = Math.max(0, SENTENCES_PER_UNIT - cnt);
+                        const parts: string[] = [];
+                        if (needGap > 0) parts.push(`${needGap} ta gap`);
+                        if (!u.is_completed) parts.push('tugatish belgisi');
+                        return `Unit ${u.unit_number} (${parts.join(', ')})`;
+                      })
+                      .join(' · ')}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {status && (
@@ -188,6 +288,7 @@ export default function Grammar() {
             const done = !!u.is_completed;
             const list = sentencesMap[u.id] ?? parseSentences(u.notes);
             const filledCount = list.filter((s) => s.trim().length > 0).length;
+            const remainingInUnit = Math.max(0, SENTENCES_PER_UNIT - filledCount);
 
             return (
               <div
@@ -211,6 +312,7 @@ export default function Grammar() {
                       >
                         <Sparkles className="h-3 w-3" />
                         {filledCount} / {SENTENCES_PER_UNIT} gap
+                        {remainingInUnit > 0 ? ` · yana ${remainingInUnit} ta qoldi` : ' · to‘liq'}
                       </span>
                     </div>
                     <h2 className="mt-1.5 text-2xl font-bold text-slate-900">{u.title}</h2>
