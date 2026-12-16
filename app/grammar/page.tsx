@@ -31,89 +31,113 @@ type UnitPatch = Partial<GrammarUnit> & {
   completed_at?: string | null;
 };
 
+function isPdfGarbageToken(token: string): boolean {
+  const clean = token.trim();
+  if (!clean) return true;
+  if (clean.startsWith('/') || clean.startsWith('<<') || clean.startsWith('>>')) return true;
+  if (/^(%PDF|obj|endobj|stream|endstream|xref|trailer|startxref|Font|Type1|Helvetica|Encoding|WinAnsiEncoding|MediaBox|Resources|ProcSet|Contents|Parent|Subtype|BaseFont|Filter|FlateDecode|Length|ReportLab|Generated|PDF|document|opensource)$/i.test(clean)) {
+    return true;
+  }
+  if (/^\d+(\.\d+)?$/.test(clean)) return true;
+  return false;
+}
+
+function cleanExtractedText(rawText: string): string {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .split(/\s+/)
+        .filter((tok) => !isPdfGarbageToken(tok))
+        .join(' ')
+        .trim()
+    )
+    .filter((line) => line.length >= 2 && /[A-Za-z\u0400-\u04FF]/.test(line));
+
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+async function extractCleanPdfText(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+
+  try {
+    const pdfjs = await import('pdfjs-dist');
+    const data = new Uint8Array(buffer);
+    const loadingTask = pdfjs.getDocument({ data, useWorkerFetch: false });
+    const doc = await loadingTask.promise;
+    const pages: string[] = [];
+
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const textContent = await page.getTextContent();
+      const pageText = textContent.items
+        .map((item) => ('str' in item && typeof item.str === 'string' ? item.str : ''))
+        .join(' ');
+      const cleanedPage = cleanExtractedText(pageText);
+      if (cleanedPage) {
+        pages.push(`--- ${i}-bet ---\n${cleanedPage}`);
+      }
+    }
+
+    if (pages.length > 0) {
+      return pages.join('\n\n').trim();
+    }
+  } catch {
+    // pdfjs o'qiy olmasa, quyidagi tozalangan usulga o'tamiz
+  }
+
+  const raw = new TextDecoder('latin1').decode(new Uint8Array(buffer));
+  const btMatches = [...raw.matchAll(/BT([\s\S]*?)ET/g)];
+  const extractedParts: string[] = [];
+
+  for (const m of btMatches) {
+    const strMatches = [...m[1].matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g)];
+    const part = strMatches
+      .map((s) => s[1].replace(/\\([()\\])/g, '$1'))
+      .join(' ');
+    const cleaned = cleanExtractedText(part);
+    if (cleaned) extractedParts.push(cleaned);
+  }
+
+  return extractedParts.join('\n').trim();
+}
+
 function buildQuestionsFromUnits(allUnits: GrammarUnit[]): FlashQA[] {
   const list: FlashQA[] = [];
 
   allUnits.forEach((u) => {
-    const cleanNotes = (u.notes ?? '').trim();
+    const rawNotes = (u.notes ?? '').trim();
+    const cleanNotes = cleanExtractedText(rawNotes);
+
     if (cleanNotes) {
-      const sentences = cleanNotes
-        .split(/(?<=[.!?])\s+|\n+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length >= 12);
+      const blocks = cleanNotes
+        .split(/\n+/)
+        .map((b) => b.trim())
+        .filter((b) => b.length >= 15);
 
-      if (sentences.length > 0) {
-        sentences.slice(0, 3).forEach((part, idx) => {
-          list.push({
-            id: `${u.id}-note-${idx}`,
-            unitNumber: u.unit_number,
-            dayNumber: u.day_number,
-            topic: u.title,
-            question: `Unit ${u.unit_number} (${u.title}) — qoidani eslang va davom ettiring:`,
-            answer: part,
-          });
+      blocks.slice(0, 2).forEach((block, idx) => {
+        list.push({
+          id: `${u.id}-note-${idx}`,
+          unitNumber: u.unit_number,
+          dayNumber: u.day_number,
+          topic: u.title,
+          question: `Unit ${u.unit_number} — "${u.title}": qoidani eslab ko‘ring`,
+          answer: block,
         });
-      }
+      });
+    } else {
+      list.push({
+        id: `${u.id}-title`,
+        unitNumber: u.unit_number,
+        dayNumber: u.day_number,
+        topic: u.title,
+        question: `Unit ${u.unit_number} — "${u.title}" mavzusini eslang (qoidasi va 1 ta misol)`,
+        answer: `Mavzu: ${u.title} (Unit ${u.unit_number}, ${u.day_number}-kun). Bu unitga hali qoida yozilmagan — "Qoida yozish"ga o‘z qisqa izohingizni kiritsangiz, shu yerda chiqadi.`,
+      });
     }
-
-    list.push({
-      id: `${u.id}-core`,
-      unitNumber: u.unit_number,
-      dayNumber: u.day_number,
-      topic: u.title,
-      question: `"${u.title}" (Unit ${u.unit_number}) qachon va qanday ishlatiladi? Qisqa qoidasi va misol ayting.`,
-      answer:
-        cleanNotes ||
-        `Unit ${u.unit_number} — ${u.title} (${u.day_number}-kun mavzusi). Qoida yozish maydoniga o‘z qisqa izohingizni kiritsangiz, takrorlashda aynan o‘zingiz yozgan matn chiqadi.`,
-    });
   });
 
   return list;
-}
-
-async function extractTextFromFile(file: File): Promise<string> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const rawDecoder = new TextDecoder('latin1');
-  const raw = rawDecoder.decode(bytes);
-
-  // PDF ichidagi matn bloklari (BT ... ET) va qavsdagi satrlarni ajratish
-  const chunks: string[] = [];
-  const btRegex = /BT([\s\S]*?)ET/g;
-  let btMatch: RegExpExecArray | null;
-
-  while ((btMatch = btRegex.exec(raw)) !== null) {
-    const block = btMatch[1];
-    const strRegex = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
-    let strMatch: RegExpExecArray | null;
-    const lineParts: string[] = [];
-
-    while ((strMatch = strRegex.exec(block)) !== null) {
-      const cleaned = strMatch[1]
-        .replace(/\\([()\\])/g, '$1')
-        .replace(/[^\x20-\x7E\u0400-\u04FF]/g, ' ')
-        .trim();
-      if (cleaned) lineParts.push(cleaned);
-    }
-
-    if (lineParts.length > 0) {
-      chunks.push(lineParts.join(' '));
-    }
-  }
-
-  const joined = chunks.join('\n').replace(/\s+/g, ' ').trim();
-  if (joined.length >= 25) {
-    return joined;
-  }
-
-  // Agar oddiy matn yoki boshqa kodlangan qism bo'lsa, o'qiladigan so'zlarni ajratamiz
-  const fallback = raw
-    .replace(/[^\x20-\x7E\u0400-\u04FF\n]/g, ' ')
-    .split(/\s+/)
-    .filter((tok) => /[A-Za-z0-9\u0400-\u04FF]{2,}/.test(tok) && !/^(obj|endobj|stream|endstream|xref|trailer|Font|Type1|Helvetica|FlateDecode)$/i.test(tok))
-    .join(' ')
-    .trim();
-
-  return fallback.slice(0, 12000);
 }
 
 export default function Grammar() {
@@ -124,7 +148,6 @@ export default function Grammar() {
   const [status, setStatus] = useState('Yuklanmoqda...');
   const [uploadingPdf, setUploadingPdf] = useState(false);
 
-  // Random savol-javob takrorlash holati
   const [quizOpen, setQuizOpen] = useState(false);
   const [quizQueue, setQuizQueue] = useState<FlashQA[]>([]);
   const [quizIdx, setQuizIdx] = useState(0);
@@ -205,12 +228,12 @@ export default function Grammar() {
     }
 
     setUploadingPdf(true);
-    setStatus('PDF matni o‘qilmoqda va bazaga saqlanmoqda...');
+    setStatus('PDF ichidagi o‘qiladigan matn ajratilmoqda...');
 
     try {
-      const extracted = await extractTextFromFile(file);
+      const extracted = await extractCleanPdfText(file);
       if (!extracted) {
-        notify('PDF ichidan matn topilmadi. Kerakli qoidani o‘zingiz ham yozib qo‘yishingiz mumkin.', 'error');
+        notify('Bu PDF ichida ochiq matn topilmadi (rasm/skaner PDF bo‘lishi mumkin). Qoidani qo‘lda yozib saqlang.', 'error');
         setStatus('');
         setUploadingPdf(false);
         return;
@@ -226,9 +249,9 @@ export default function Grammar() {
       await Promise.all(
         units.map(async (u, idx) => {
           const pdfBlock = chunks[idx] || '';
-          const header = `[PDF: ${file.name} — ${day}-kun]`;
+          const header = `[${file.name} — ${day}-kun]`;
           const merged = u.notes
-            ? `${u.notes}\n\n${header}\n${pdfBlock}`
+            ? `${cleanExtractedText(u.notes)}\n\n${header}\n${pdfBlock}`
             : `${header}\n${pdfBlock}`;
           const trimmed = merged.slice(0, 4000);
           nextDraft[u.id] = trimmed;
@@ -238,9 +261,9 @@ export default function Grammar() {
 
       setNotesDraft(nextDraft);
       await loadData();
-      notify(`"${file.name}" ma’lumoti ${day}-kun unitlariga joylandi`, 'success');
+      notify(`"${file.name}" dan toza matn ${day}-kun unitlariga joylandi`, 'success');
     } catch {
-      notify('Faylni o‘qishda xatolik yuz berdi', 'error');
+      notify('PDF ni o‘qishda xatolik yuz berdi', 'error');
       setStatus('');
     } finally {
       setUploadingPdf(false);
@@ -252,7 +275,7 @@ export default function Grammar() {
   const startRandomReview = () => {
     const source = questionBank.length > 0 ? questionBank : buildQuestionsFromUnits(units);
     if (source.length === 0) {
-      notify('Savol-javob uchun avval unit yoki qoida ma’lumoti kerak', 'info');
+      notify('Takrorlash uchun unitlar topilmadi', 'info');
       return;
     }
 
@@ -398,7 +421,7 @@ export default function Grammar() {
 
                 <details className="mt-4 rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5" open={!!u.notes}>
                   <summary className="cursor-pointer font-bold text-slate-700 transition hover:text-red-600">
-                    {u.notes ? 'Qoida va PDF matnini ko‘rish / tahrirlash' : 'Qoida yoki PDF eslatma yozish'}
+                    {u.notes ? 'Qoida va darslik matnini ko‘rish / tahrirlash' : 'Qoida yoki eslatma yozish'}
                   </summary>
                   <textarea
                     rows={5}
