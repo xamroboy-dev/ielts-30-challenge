@@ -1,26 +1,141 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --bg: #e9e4d8;
+  --surface: #f4f0e6;
+  --surface-2: #e3ddd0;
+  --border: rgba(21, 23, 22, 0.16);
+  --text: #262a2b;
+  --muted: #40464a;
+  --brand: #a63a2b;
+  --brand-2: #565c5a;
+  --gold: #9a9c95;
+  --danger: #a63a2b;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--border);
+  --color-ink: var(--text);
+  --color-muted: var(--muted);
+  --color-brand: var(--brand);
+  --color-brand2: var(--brand-2);
+  --color-gold: var(--gold);
+  --font-sans: var(--font-sans), system-ui, sans-serif;
+  --radius-md: 2px;
+  --radius-lg: 3px;
+  --radius-xl: 3px;
+  --radius-2xl: 4px;
+  --radius-3xl: 4px;
+  --font-display: var(--font-sans), system-ui, sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  color-scheme: light;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Sayohat kundaligi foni: nozik yomg'ir chiziqlari va qum-qog'oz kayfiyati */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background-image:
+    radial-gradient(circle at 82% 8%, rgba(166, 58, 43, 0.08), transparent 45%),
+    radial-gradient(circle at 15% 88%, rgba(86, 92, 90, 0.09), transparent 50%),
+    repeating-linear-gradient(
+      105deg,
+      transparent 0 28px,
+      rgba(21, 23, 22, 0.035) 28px 29px,
+      transparent 29px 58px
+    );
+  pointer-events: none;
+}
+
+/* components qatlami: Tailwind ranglari (masalan, kartaning to'q orqa tomoni) ustun turadi */
+@layer components {
+/* Siyoh bilan chizilgan qog'oz */
+.card {
+  background: #f4f0e6;
+  border: 2px solid #151716;
+  border-radius: 3px 14px 4px 12px / 12px 4px 14px 3px;
+  box-shadow: 5px 5px 0 rgba(21, 23, 22, 0.14);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+.card-hover:hover { transform: translate(-2px, -2px); box-shadow: 8px 8px 0 rgba(166, 58, 43, 0.25); }
+.eyebrow { font-size: 0.875rem; font-weight: 600; color: var(--muted); }
+.btn-primary {
+  background: #a63a2b; color: #f4f0e6; font-weight: 700;
+  border: 2px solid #151716; border-radius: 3px; padding: 11px 22px;
+  box-shadow: 4px 4px 0 #151716;
+}
+.btn-primary:hover { background: #151716; color: #e9e4d8; }
+.btn-primary:active { transform: translate(3px, 3px); box-shadow: 1px 1px 0 #151716; }
+.text-gradient { color: #a63a2b; }
+}
+
+/* O'qishli matn: hamma o'lcham biroz kattaroq */
+html { font-size: 112.5%; }
+h1, h2 { letter-spacing: normal !important; }
+
+.sea { animation: sway 9s ease-in-out infinite; }
+@keyframes sway { 50% { transform: translateX(40px); } }
+@media (prefers-reduced-motion: reduce) { .sea { animation: none; } }
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: rgba(21, 23, 22, 0.3); }
+
+/* Yozuvlar biroz yumshoqroq */
+main h1, main h2 { font-weight: 600 !important; }
+main .font-extrabold { font-weight: 700; }
+
+/* Momaqaldiroq */
+.rain {
+  background: repeating-linear-gradient(105deg, transparent 0 26px, #262a2b 26px 27px, transparent 27px 53px);
+  mask-image: repeating-linear-gradient(180deg, #000 0 60px, transparent 60px 130px);
+  animation: rain 0.5s linear infinite;
+}
+@keyframes rain { to { transform: translateY(130px); } }
+.bolt { animation: bolt 1.2s ease-out forwards; background: rgba(244, 240, 230, 0.25); }
+@keyframes bolt { 0% { opacity: 0; } 12% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .rain, .bolt { animation: none; } }
+/* ---------- Yozuvlar tartibi ---------- */
+main h1 {
+  font-size: clamp(1.65rem, 3.2vw, 2.1rem);
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em !important;
+}
+main h2 {
+  font-size: 1.35rem;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.01em !important;
+}
+main h3 {
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: normal;
+}
+/* lug‘at kartasidagi inglizcha so‘z kattaroq qoladi */
+main h3.text-4xl {
+  font-size: 1.9rem;
+  font-weight: 700;
+}
+main p {
+  line-height: 1.6;
+}
+main .text-xs {
+  font-size: 0.8rem;
+  line-height: 1.5;
 }

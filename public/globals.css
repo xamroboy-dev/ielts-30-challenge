@@ -1,0 +1,95 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #e9e4d8;
+  --surface: #f4f0e6;
+  --surface-2: #e3ddd0;
+  --border: rgba(21, 23, 22, 0.16);
+  --text: #151716;
+  --muted: #565c5a;
+  --brand: #a63a2b;
+  --brand-2: #565c5a;
+  --gold: #9a9c95;
+  --danger: #a63a2b;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--border);
+  --color-ink: var(--text);
+  --color-muted: var(--muted);
+  --color-brand: var(--brand);
+  --color-brand2: var(--brand-2);
+  --color-gold: var(--gold);
+  --font-sans: var(--font-sans), system-ui, sans-serif;
+  --radius-md: 2px;
+  --radius-lg: 3px;
+  --radius-xl: 3px;
+  --radius-2xl: 4px;
+  --radius-3xl: 4px;
+  --font-display: var(--font-sans), system-ui, sans-serif;
+}
+
+html {
+  color-scheme: light;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Sayohat kundaligi foni: nozik yomg'ir chiziqlari va qum-qog'oz kayfiyati */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background-image:
+    radial-gradient(circle at 82% 8%, rgba(166, 58, 43, 0.08), transparent 45%),
+    radial-gradient(circle at 15% 88%, rgba(86, 92, 90, 0.09), transparent 50%),
+    repeating-linear-gradient(
+      105deg,
+      transparent 0 28px,
+      rgba(21, 23, 22, 0.035) 28px 29px,
+      transparent 29px 58px
+    );
+  pointer-events: none;
+}
+
+/* components qatlami: Tailwind ranglari (masalan, kartaning to'q orqa tomoni) ustun turadi */
+@layer components {
+/* Siyoh bilan chizilgan qog'oz */
+.card {
+  background: #f4f0e6;
+  border: 2px solid #151716;
+  border-radius: 3px 14px 4px 12px / 12px 4px 14px 3px;
+  box-shadow: 5px 5px 0 rgba(21, 23, 22, 0.14);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+.card-hover:hover { transform: translate(-2px, -2px); box-shadow: 8px 8px 0 rgba(166, 58, 43, 0.25); }
+.eyebrow { font-size: 0.875rem; font-weight: 600; color: var(--muted); }
+.btn-primary {
+  background: #a63a2b; color: #f4f0e6; font-weight: 700;
+  border: 2px solid #151716; border-radius: 3px; padding: 11px 22px;
+  box-shadow: 4px 4px 0 #151716;
+}
+.btn-primary:hover { background: #151716; color: #e9e4d8; }
+.btn-primary:active { transform: translate(3px, 3px); box-shadow: 1px 1px 0 #151716; }
+.text-gradient { color: #a63a2b; }
+}
+
+/* O'qishli matn: hamma o'lcham biroz kattaroq */
+html { font-size: 112.5%; }
+h1, h2 { letter-spacing: normal !important; }
+
+.sea { animation: sway 9s ease-in-out infinite; }
+@keyframes sway { 50% { transform: translateX(40px); } }
+@media (prefers-reduced-motion: reduce) { .sea { animation: none; } }
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: rgba(21, 23, 22, 0.3); }
